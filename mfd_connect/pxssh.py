@@ -6,6 +6,7 @@ import codecs
 import logging
 import platform
 from pathlib import Path
+from shlex import quote
 
 from subprocess import CalledProcessError
 from typing import Type, TYPE_CHECKING
@@ -281,7 +282,7 @@ class PxsshConnection(AsyncConnection):
         :return: command
         """
         if self.__use_sudo:
-            return f'sudo sh -c "{command}"' if "echo" in command else f"sudo {command}"
+            return f"sudo sh -c {quote(command)}" if "echo" in command else f"sudo {command}"
         return command
 
     def enable_sudo(self) -> None:

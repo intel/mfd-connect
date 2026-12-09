@@ -3,6 +3,7 @@
 """Module for pxssh tests."""
 
 import platform
+from shlex import split
 
 from subprocess import CalledProcessError
 from unittest.mock import patch, Mock
@@ -317,12 +318,18 @@ class TestPxsshConnection:
         with pytest.raises(SSHReconnectException):
             pxssh._reconnect()
 
-    def test__adjust_command(self, pxssh):
+    @pytest.mark.parametrize(
+        "cmd",
+        ["some cmd", """stty 460800 raw -echo < '/dev/serial port'"'"'s $(printf unexpected)'"""],
+    )
+    def test__adjust_command(self, pxssh, cmd):
         pxssh._os_type = OSType.POSIX
         pxssh._os_type = OSType.POSIX
         pxssh.enable_sudo()
-        cmd = "some cmd"
-        assert pxssh._adjust_command(cmd) == "sudo " + cmd
+        if "echo" in cmd:
+            assert split(pxssh._adjust_command(cmd)) == ["sudo", "sh", "-c", cmd]
+        else:
+            assert pxssh._adjust_command(cmd) == "sudo " + cmd
 
     def test__adjust_command_disable_sudo(self, pxssh):
         pxssh._os_type = OSType.POSIX

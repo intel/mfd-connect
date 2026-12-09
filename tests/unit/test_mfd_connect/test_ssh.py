@@ -10,6 +10,7 @@ import sys
 import time
 from contextlib import nullcontext as does_not_raise
 from pathlib import Path
+from shlex import split
 from subprocess import CalledProcessError
 from unittest.mock import patch, Mock, MagicMock
 
@@ -443,13 +444,20 @@ class TestSSHConnection:
         completed_process = ssh.execute_command("cmd arg1 arg2", custom_exception=self.CustomTestException)
         assert completed_process.args == "sudo cmd arg1 arg2"
 
-    def test_enable_sudo_echo_cmd(self, ssh, mocker):
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo arg > /some/restricted/path",
+            """stty 460800 raw -echo < '/dev/serial port'"'"'s $(printf unexpected)'""",
+        ],
+    )
+    def test_enable_sudo_echo_cmd(self, ssh, mocker, command):
         ssh._os_type = OSType.POSIX
         ssh.enable_sudo()
         ssh._exec_command = mocker.Mock(return_value=(None, None, None, 0))
         ssh._connection = mocker.create_autospec(mfd_connect.ssh.SSHClient)
-        completed_process = ssh.execute_command("echo arg > /some/restricted/path")
-        assert completed_process.args == 'sudo sh -c "echo arg > /some/restricted/path"'
+        completed_process = ssh.execute_command(command)
+        assert split(completed_process.args) == ["sudo", "sh", "-c", command]
 
     def test_enable_sudo_invalid_os_type(self, ssh):
         ssh._os_type = OSType.WINDOWS

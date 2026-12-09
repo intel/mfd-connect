@@ -1,6 +1,8 @@
 # Copyright (C) 2025 Intel Corporation
 # SPDX-License-Identifier: MIT
 import sys
+import os
+from subprocess import run
 from textwrap import dedent
 
 import pytest
@@ -8,6 +10,7 @@ from mfd_common_libs import log_levels
 from mfd_typing.os_values import OSName, OSType
 
 from mfd_connect.base import ConnectionCompletedProcess
+from mfd_connect import LocalConnection, SSHConnection
 from mfd_connect.exceptions import ModuleFrameworkDesignError
 from mfd_connect.pathlib.path import (
     CustomWindowsPath,
@@ -166,19 +169,44 @@ class TestCustomPosixPath:
     def test_expanduser_pre312(self, mocker):
         mock_conn = mocker.Mock()
         mock_conn.execute_command.return_value = ConnectionCompletedProcess(
-            return_code=0, args="command", stdout="/home/test", stderr="stderr"
+            return_code=0, args="command", stdout="test:x:1000:1000:Test:/home/test:/bin/sh", stderr="stderr"
         )
         path = CustomPosixPath("~/a", owner=mock_conn)
         assert path.expanduser() == CustomPosixPath("/home/test/a", owner=mock_conn)
 
     @pytest.mark.skipif(sys.version_info < (3, 12), reason="requires python3.12 or higher")
-    def test_expanduser_post312(self, mocker):
+    @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+    @pytest.mark.parametrize("connection_type", [LocalConnection, SSHConnection])
+    @pytest.mark.parametrize("sudo_enabled", [False, True])
+    def test_expanduser_post312(self, mocker, connection_type, sudo_enabled):
+        connection = object.__new__(connection_type)
+        setattr(connection, f"_{connection_type.__name__}__use_sudo", sudo_enabled)
+
+        def execute_command(command, *, shell):
+            # Simulate the connection identity and sudo's USER change without elevated privileges.
+            return run(
+                'USER=test; id() { printf "%s\\n" test; }; '
+                'getent() { printf "%s:x:1000:1000:Test:/home/%s:/bin/sh\\n" "$2" "$2"; }; '
+                'sudo() { USER=root "$@"; }; ' + connection._adjust_command(command),
+                shell=shell,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        mocker.patch.object(connection, "execute_command", side_effect=execute_command)
+        path = CustomPosixPath("~/a", owner=connection)
+        assert path.expanduser() == CustomPosixPath("/home/test/a", owner=connection)
+
+    @pytest.mark.parametrize("passwd_entry", ["", "test:x:1000:1000:Test::/bin/sh"])
+    def test_expanduser_home_not_found(self, mocker, passwd_entry):
         mock_conn = mocker.Mock()
         mock_conn.execute_command.return_value = ConnectionCompletedProcess(
-            return_code=0, args="command", stdout="/home/test", stderr="stderr"
+            return_code=0, args="command", stdout=passwd_entry, stderr="stderr"
         )
         path = CustomPosixPath("~/a", owner=mock_conn)
-        assert path.expanduser() == CustomPosixPath("/home/test/a", owner=mock_conn)
+        with pytest.raises(RuntimeError, match="Could not determine the connection user's home directory."):
+            path.expanduser()
 
     def test_expanduser_no_tilde(self, mocker):
         mock_conn = mocker.Mock()

@@ -527,5 +527,5 @@ class LocalConnection(PythonConnection):
         :return: command
         """
         if self.__use_sudo:
-            return f'sudo sh -c "{command}"' if "echo" in command else f"sudo {command}"
+            return f"sudo sh -c {shlex.quote(command)}" if "echo" in command else f"sudo {command}"
         return command

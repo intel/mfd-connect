@@ -89,6 +89,7 @@ class TestSerialConnection:
         serial._remote_host = host_conn
         serial._telnet_port = 1240
         serial._serial_device = "/dev/ttyUSB1"
+        serial._baudrate = 460800
         serial._telnet_connection = mocker.create_autospec(Connection)
         serial.cache_system_data = True
         return serial
@@ -97,21 +98,21 @@ class TestSerialConnection:
         caplog.set_level(log_levels.MODULE_DEBUG)
         log_message = "Could not connect to target, setting baudrate for serial device and retrying..."
         mocker.patch.object(SerialConnection, "_run_netcat", return_value=None)
-        mocker.patch.object(SerialConnection, "_set_baudrate", return_value=None)
+        mocker.patch.object(SerialConnection, "_configure_serial_port", return_value=None)
         mocker.patch.object(TelnetConnection, "__init__", side_effect=[TelnetException, None])
 
         serial = SerialConnection(
             connection=host_conn, username="root", password="***", telnet_port=1240, serial_device="/dev/ttyUSB1"
         )
         assert log_message in caplog.messages
-        serial._set_baudrate.assert_called_once()
+        serial._configure_serial_port.assert_called_once()
 
     def test_set_baudrate_if_could_not_connect_failed(self, mocker, caplog, host_conn):
         caplog.set_level(log_levels.MODULE_DEBUG)
         baudrate = 460800
         log_message = "Could not connect to target, setting baudrate for serial device and retrying..."
         mocker.patch.object(SerialConnection, "_run_netcat", return_value=None)
-        mocker.patch.object(SerialConnection, "_set_baudrate", return_value=None)
+        mocker.patch.object(SerialConnection, "_configure_serial_port", return_value=None)
         mocker.patch.object(TelnetConnection, "__init__", side_effect=TelnetException)
 
         with pytest.raises(SerialException, match=f"Could not connect to target after setting baudrate to {baudrate}"):
@@ -124,7 +125,7 @@ class TestSerialConnection:
                 baudrate=baudrate,
             )
             assert log_message in caplog.messages
-            serial._set_baudrate.assert_called_once()
+            serial._configure_serial_port.assert_called_once()
 
     def test_run_netcat_kill_previous_connection(self, mocker, caplog, serial):
         caplog.set_level(log_levels.MODULE_DEBUG)
@@ -136,11 +137,19 @@ class TestSerialConnection:
         serial._remote_host.execute_command.return_value = ConnectionCompletedProcess(
             return_code=0, args=f'pkill -f "nc -k -l -4 {serial._telnet_port}"', stdout="stdout", stderr="stderr"
         )
-        serial._remote_host.start_process.return_value = mocker.create_autospec(RemoteProcess)
-
+        serial._remote_host.start_process.return_value = netcat_process
         serial._run_netcat()
-        serial._remote_host.execute_command.assert_called_once_with(
-            f'pkill -f "nc -k -l -4 {serial._telnet_port}"', expected_return_codes=None
+        serial._remote_host.assert_has_calls(
+            [
+                mocker.call.execute_command(
+                    f'pkill -f "nc -k -l -4 {serial._telnet_port}"', expected_return_codes=None
+                ),
+                mocker.call.start_process(
+                    "exec 3<> /dev/ttyUSB1 && stty 460800 raw -echo <&3 && nc -k -l -4 1240 <&3 >&3 3>&-",
+                    shell=True,
+                ),
+            ],
+            any_order=False,
         )
         assert log_message in caplog.messages
 
@@ -154,23 +163,49 @@ class TestSerialConnection:
         mocker.patch("time.sleep")
 
         serial._serial_logs_path = None
+        serial._remote_host.get_os_name.return_value = OSName.FREEBSD
+        serial._serial_device = "/dev/serial port's console"
         serial._run_netcat()
         serial._remote_host.start_process.assert_called_once_with(
-            f"nc -k -l -4 {serial._telnet_port} > {serial._serial_device} < {serial._serial_device}", shell=True
+            "exec 3<> '/dev/serial port'\"'\"'s console' && stty 460800 raw -echo <&3 && "
+            "nc -k -l -4 1240 <&3 >&3 3>&-",
+            shell=True,
         )
         assert all(msg in caplog.messages for msg in log_messages)
 
-    def test_run_netcat_server_not_running_exception(self, mocker, serial):
+    @pytest.mark.parametrize(
+        "return_code, message",
+        [
+            (1, "Netcat server did not start properly. Make sure pppd connection is not blocking this device."),
+            (127, "Serial redirection requires stty and nc on the controller."),
+        ],
+    )
+    def test_run_netcat_server_not_running_exception(self, mocker, serial, return_code, message):
         mocker.patch("time.sleep")
         netcat_process = mocker.create_autospec(RemoteProcess)
         netcat_process.running = False
+        netcat_process.return_code = return_code
         serial._remote_host.start_process.return_value = netcat_process
 
-        with pytest.raises(
-            SerialException,
-            match="Netcat server did not start properly. Make sure pppd connection is not blocking this device.",
-        ):
+        with pytest.raises(SerialException, match=message):
             serial._run_netcat()
+
+    def test_configure_serial_port(self, serial):
+        serial._serial_device = "/dev/serial port's console"
+        serial._configure_serial_port()
+        serial._remote_host.execute_command.assert_called_once_with(
+            command="stty 460800 raw -echo < '/dev/serial port'\"'\"'s console'", shell=True
+        )
+
+    def test_configure_serial_port_stty_missing(self, serial):
+        serial._remote_host.execute_command.side_effect = ConnectionCalledProcessError(127, "stty")
+        with pytest.raises(SerialException, match="Serial port configuration requires stty on the controller."):
+            serial._configure_serial_port()
+
+    def test_configure_serial_port_command_failed(self, serial):
+        serial._remote_host.execute_command.side_effect = ConnectionCalledProcessError(1, "stty")
+        with pytest.raises(ConnectionCalledProcessError):
+            serial._configure_serial_port()
 
     def test_trigger_tee_serial_logging(self, mocker, caplog, serial):
         log_messages = [
