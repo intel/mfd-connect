@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 from subprocess import CompletedProcess, PIPE, DEVNULL, STDOUT, CalledProcessError
 from types import ModuleType
+from shlex import split
 
 from netaddr import IPAddress
 
@@ -397,15 +398,17 @@ class TestLocalConnection:
         )
         local_conn._run_command.assert_called_with(["ping", "localhost"], None, None, None, False, -1, -1, None)
 
-    def test__adjust_command(self, local_conn_with_process_cls):
+    @pytest.mark.parametrize(
+        "echo_command",
+        ["echo arg1", """stty 460800 raw -echo < '/dev/serial port'"'"'s $(printf unexpected)'"""],
+    )
+    def test__adjust_command(self, local_conn_with_process_cls, echo_command):
         command = "command arg1 arg2"
-        echo_command = "echo arg1"
         command_with_sudo = "sudo command arg1 arg2"
-        echo_command_with_sudo = 'sudo sh -c "echo arg1"'
         assert local_conn_with_process_cls._adjust_command(command) == command
         local_conn_with_process_cls.enable_sudo()
         assert local_conn_with_process_cls._adjust_command(command) == command_with_sudo
-        assert local_conn_with_process_cls._adjust_command(echo_command) == echo_command_with_sudo
+        assert split(local_conn_with_process_cls._adjust_command(echo_command)) == ["sudo", "sh", "-c", echo_command]
         local_conn_with_process_cls.disable_sudo()
 
     def test_enable_sudo_posix(self, local_conn_with_process_cls, mocker):

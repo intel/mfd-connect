@@ -16,6 +16,7 @@ from mfd_common_libs import add_logging_level, log_levels
 from subprocess import CalledProcessError
 from typing import Iterable, Optional, Type, Union, TYPE_CHECKING, List
 from pathlib import Path
+from shlex import quote
 from .base import Connection, AsyncConnection, ConnectionCompletedProcess
 from .telnet.telnet import TelnetConnection
 from .exceptions import (
@@ -84,7 +85,7 @@ class SerialConnection(Connection):
         """
         super().__init__(model=model, cache_system_data=cache_system_data)
         self._ip = connection._ip
-        self._telnet_port = telnet_port
+        self._telnet_port = int(telnet_port)
         self._serial_device = serial_device
         self._baudrate = baudrate
         self._is_veloce = is_veloce
@@ -118,7 +119,7 @@ class SerialConnection(Connection):
                 level=log_levels.MODULE_DEBUG,
                 msg="Could not connect to target, setting baudrate for serial device and retrying...",
             )
-            self._set_baudrate()
+            self._configure_serial_port()
             try:
                 self._telnet_connection = TelnetConnection(
                     ip=self._ip,
@@ -146,15 +147,26 @@ class SerialConnection(Connection):
         self._remote_host.execute_command(f'pkill -f "nc -k -l -4 {self._telnet_port}"', expected_return_codes=None)
 
         logger.log(level=log_levels.MODULE_DEBUG, msg="Starting netcat server on host")
-        netcat_server_command = f"nc -k -l -4 {self._telnet_port} > {self._serial_device} < {self._serial_device}"
+        serial_device = quote(self._serial_device)
+        # Keep the tty open so FreeBSD does not reset termios between stty and netcat.
+        netcat_server_command = (
+            f"exec 3<> {serial_device} && {self._get_serial_configuration_command()} <&3 && "
+            f"nc -k -l -4 {self._telnet_port} <&3 >&3 3>&-"
+        )
         self._server_process = self._remote_host.start_process(netcat_server_command, shell=True)
 
         logger.log(level=log_levels.MODULE_DEBUG, msg="Waiting for netcat server to start...")
         time.sleep(start_netcat_wait_time)
 
         if not self._server_process.running:
+            if self._server_process.return_code == 127:
+                raise SerialException(
+                    "Serial redirection requires stty and nc on the controller. "
+                    "Install the missing utility and ensure both are available in PATH."
+                )
             raise SerialException(
-                "Netcat server did not start properly. Make sure pppd connection is not blocking this device."
+                "Netcat server did not start properly. Make sure pppd connection is not blocking this device. "
+                f"Details: {self._server_process.stderr_text}"
             )
         logger.log(level=log_levels.MODULE_DEBUG, msg="Netcat sender server is running")
 
@@ -189,27 +201,35 @@ class SerialConnection(Connection):
             raise SerialException("Triggering tee did not succeed.")
         logger.log(level=log_levels.MODULE_DEBUG, msg="nc | tee logging processes started properly.")
 
-    def _set_baudrate(self) -> None:
-        """
-        Initialize serial device baud rate.
+    def _get_serial_configuration_command(self) -> str:
+        """Build a portable stty command that configures the tty on standard input."""
+        return f"stty {quote(str(self._baudrate))} raw -echo"
 
-        This method's purpose is to enable serial device communication through Telnet when no previous
-        connection was established. Without it, there would be no login prompt appearing for Telnet.
-
-        :raises ConnectionCalledProcessError: if executing or killing `screen` or `stty` command failed
+    def _configure_serial_port(self) -> None:
         """
-        logger.log(level=log_levels.MODULE_DEBUG, msg=f"Setting {self._baudrate} for device {self._serial_device}")
-        res = self._remote_host.execute_command(
-            command=f"screen -dm {self._serial_device} {self._baudrate}", expected_return_codes={0, 127}
+        Set the serial device's baud rate, enable raw mode, and disable echo.
+
+        Framing and modem-control flags not affected by raw mode are preserved.
+
+        :raises SerialException: if `stty` is not installed on the controller
+        :raises ConnectionCalledProcessError: if executing `stty` failed
+        """
+        logger.log(
+            level=log_levels.MODULE_DEBUG,
+            msg=f"Configuring {self._serial_device} with baudrate {self._baudrate} in raw mode",
         )
-        if res.return_code == 127:
-            logger.log(
-                level=log_levels.MODULE_DEBUG, msg="Unable to execute screen command to set baud rate, trying stty..."
+        try:
+            self._remote_host.execute_command(
+                command=f"{self._get_serial_configuration_command()} < {quote(self._serial_device)}",
+                shell=True,
             )
-            self._remote_host.execute_command(command=f"stty -F {self._serial_device} {self._baudrate}", shell=True)
-            return
-
-        self._remote_host.execute_command("pkill screen")
+        except CalledProcessError as exc:
+            if exc.returncode != 127:
+                raise
+            raise SerialException(
+                "Serial port configuration requires stty on the controller. "
+                "Install stty (provided by coreutils on Linux) and ensure it is available in PATH."
+            ) from exc
 
     def _get_baudrate(self) -> int:
         logger.log(level=log_levels.MODULE_DEBUG, msg=f"Getting {self._baudrate} for device {self._serial_device}")

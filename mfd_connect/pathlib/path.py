@@ -360,9 +360,13 @@ class CustomPosixPath(CustomPath, PurePosixPath):
             return outcome.return_code == 0
 
     def expanduser(self) -> CustomPath:  # noqa:D102
-        homedir = self._owner.execute_command(
-            'echo $(getent passwd "$USER" | cut -d: -f6)', expected_return_codes=None
-        ).stdout.strip()  # remove newline flag
+        if not str(self).startswith("~"):
+            return self
+        # Resolve the connection user's identity in the outer shell, before sudo runs getent.
+        passwd_entry = self._owner.execute_command('getent passwd "$(id -un)"', shell=True).stdout.strip().split(":")
+        if len(passwd_entry) != 7 or not passwd_entry[5]:
+            raise RuntimeError("Could not determine the connection user's home directory.")
+        homedir = passwd_entry[5]
         if sys.version_info < (3, 12):
             if not (self._drv or self._root) and self._parts and self._parts[0][:1] == "~":
                 return CustomPosixPath(f"{str(self).replace('~', homedir)}", owner=self._owner)

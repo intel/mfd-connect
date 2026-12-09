@@ -870,7 +870,7 @@ class SSHConnection(AsyncConnection):
         :return: command
         """
         if self.__use_sudo:
-            return f'sudo sh -c "{command}"' if "echo" in command else f"sudo {command}"
+            return f"sudo sh -c {quote(command)}" if "echo" in command else f"sudo {command}"
         return command
 
     def start_process_by_start_tool(

@@ -911,6 +911,7 @@ conn = SSHConfigConnection(host="my-host", config_path="/path/to/config")
 TelnetConnection was created mainly with the purpose of enabling SerialConnection to work (using port redirection for telnet).
 However, this type of connection is functional as a standalone type as well.
 Due to potential security issues though, we suggest to use other Connection classes e.g. SSHConnection when possible.
+
 ### SerialConnection
 Allows to create a connection to serial device.
 Unlike other connections, this class requires an established connection to host where serial device is present.
@@ -918,8 +919,8 @@ This is caused by the fact that SerialConnection first connects to the host, red
 If you want to connect to serial on the same setup, use `LocalConnection`, otherwise choose best appropriate Connection class based on your specific use case.
 When connecting to serial devices running on Veloce emulation, please make sure to set `is_veloce` parameter accordingly.
 This causes SerialConnection to increase its timeout for executing commands due to very high response time of Veloce setups.
-Parameter `baudrate` is used to initialize connection to serial device using appropriate baudrate if it has not been used on the setup previously.
-If device was already configured (e.g. user connected to it using `screen` command), previous settings will be used instead.
+Parameter `baudrate` is used to configure serial device before netcat redirection is started.
+If login fails, baudrate is set again with `stty` and login is retried.
 You can also pass `serial_logs_path` parameter to init of SerialConnection - if you'll provide such parameter tee with the help of netcat will dump all serial movement to a log file.
 In `self.disconnect()` you can stop netcat server on host and disconnect from it. This method calls also `self.stop_logging()` - a public method which is responsible for killing logging in a serial movement.
 
