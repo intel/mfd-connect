@@ -81,6 +81,13 @@ def parsed_config(ssh_config_file: Path) -> paramiko.SSHConfig:
     return parse_ssh_config(ssh_config_file)
 
 
+def _config_from(tmp_path: Path, content: str) -> paramiko.SSHConfig:
+    """Write content to a config file and parse it."""
+    config_file = tmp_path / "config"
+    config_file.write_text(textwrap.dedent(content))
+    return parse_ssh_config(config_file)
+
+
 class TestParseSSHConfig:
     """Tests for parse_ssh_config function."""
 
@@ -193,6 +200,122 @@ class TestResolveHost:
         assert hop.hostname == "10.20.20.20"  # jump-host's HostName
         assert hop.user == "deployer"  # overridden from ProxyJump
         assert hop.port == 2222  # overridden from ProxyJump
+
+    @pytest.mark.parametrize("value", ["none", "NONE"])
+    def test_resolve_proxy_jump_none_disables_jump(self, tmp_path: Path, value: str) -> None:
+        """Test that ProxyJump none switches off a ProxyJump set by a later block."""
+        config = _config_from(
+            tmp_path,
+            f"""\
+            Host bastion
+                HostName 192.0.2.10
+                ProxyJump {value}
+
+            Host *
+                ProxyJump bastion
+            """,
+        )
+        result = resolve_host("bastion", config)
+        assert result.proxy_jump is None
+        assert result.proxy_chain == []
+
+    def test_resolve_wildcard_host_block(self, tmp_path: Path) -> None:
+        """Test that a name configured only by a wildcard Host block is resolved."""
+        config = _config_from(
+            tmp_path,
+            """\
+            Host lab-*
+                User root
+            """,
+        )
+        result = resolve_host("lab-7", config)
+        assert result.hostname == "lab-7"
+        assert result.user == "root"
+
+    def test_resolve_unknown_host_with_catch_all_block_raises_value_error(self, tmp_path: Path) -> None:
+        """Test that a bare Host * block does not make every mnemonic known."""
+        config = _config_from(
+            tmp_path,
+            """\
+            Host lab-*
+                User root
+
+            Host *
+                User admin
+            """,
+        )
+        with pytest.raises(ValueError, match="not found in SSH config"):
+            resolve_host("lba-7", config)
+
+    @pytest.mark.parametrize(
+        ("hop_spec", "hostname", "user", "port"),
+        [
+            ("ops@192.0.2.10:2222", "192.0.2.10", "ops", 2222),
+            ("ops@[2001:db8::5]:2222", "2001:db8::5", "ops", 2222),
+            ("ops@2001:db8::5", "2001:db8::5", "ops", 22),
+            ("ops@corp@gw.example.com", "gw.example.com", "ops@corp", 22),
+            ("ssh://ops@gw.example.com:2222", "gw.example.com", "ops", 2222),
+            ("ssh://ops@[2001:db8::5]/", "2001:db8::5", "ops", 22),
+        ],
+    )
+    def test_resolve_proxy_jump_hop_without_host_block(
+        self, tmp_path: Path, hop_spec: str, hostname: str, user: str, port: int
+    ) -> None:
+        """Test that a ProxyJump hop needs no Host block of its own."""
+        config = _config_from(
+            tmp_path,
+            f"""\
+            Host dut
+                HostName 192.0.2.21
+                ProxyJump {hop_spec}
+            """,
+        )
+        hop = resolve_host("dut", config).proxy_chain[0]
+        assert (hop.hostname, hop.user, hop.port) == (hostname, user, port)
+
+    def test_resolve_proxy_jump_none_on_hop_ends_chain(self, tmp_path: Path) -> None:
+        """Test that ProxyJump none on a hop ends the chain at that hop."""
+        config = _config_from(
+            tmp_path,
+            """\
+            Host dut
+                HostName 192.0.2.21
+                ProxyJump bastion
+
+            Host bastion
+                HostName 192.0.2.10
+                ProxyJump none
+
+            Host *
+                ProxyJump 192.0.2.99
+            """,
+        )
+        result = resolve_host("dut", config)
+        assert [hop.hostname for hop in result.proxy_chain] == ["192.0.2.10"]
+
+    def test_resolve_proxy_jump_empty_hop_raises_value_error(self, tmp_path: Path) -> None:
+        """Test that an empty ProxyJump hop is rejected instead of resolving an empty host name."""
+        config = _config_from(
+            tmp_path,
+            """\
+            Host dut
+                HostName 192.0.2.21
+                ProxyJump bastion,
+            """,
+        )
+        with pytest.raises(ValueError, match="Empty ProxyJump hop"):
+            resolve_host("dut", config)
+
+    def test_resolve_host_named_like_its_literal_pattern(self, tmp_path: Path) -> None:
+        """Test that a host whose name is the exact text of its Host pattern is still known."""
+        config = _config_from(
+            tmp_path,
+            """\
+            Host db[1]
+                User root
+            """,
+        )
+        assert resolve_host("db[1]", config).hostname == "db[1]"
 
 
 class TestSSHHostConfig:
