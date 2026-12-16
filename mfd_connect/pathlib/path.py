@@ -363,7 +363,12 @@ class CustomPosixPath(CustomPath, PurePosixPath):
         if not str(self).startswith("~"):
             return self
         # Resolve the connection user's identity in the outer shell, before sudo runs getent.
-        passwd_entry = self._owner.execute_command('getent passwd "$(id -un)"', shell=True).stdout.strip().split(":")
+        result = self._owner.execute_command(
+            'getent passwd "$(id -un)" 2>/dev/null || grep "^$(id -un):" /etc/passwd',
+            shell=True,
+            expected_return_codes=None,
+        )
+        passwd_entry = result.stdout.strip().split(":")
         if len(passwd_entry) != 7 or not passwd_entry[5]:
             raise RuntimeError("Could not determine the connection user's home directory.")
         homedir = passwd_entry[5]
