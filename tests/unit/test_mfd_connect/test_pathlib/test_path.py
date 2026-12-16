@@ -182,7 +182,7 @@ class TestCustomPosixPath:
         connection = object.__new__(connection_type)
         setattr(connection, f"_{connection_type.__name__}__use_sudo", sudo_enabled)
 
-        def execute_command(command, *, shell):
+        def execute_command(command, *, shell, expected_return_codes=None):
             # Simulate the connection identity and sudo's USER change without elevated privileges.
             return run(
                 'USER=test; id() { printf "%s\\n" test; }; '
@@ -215,6 +215,20 @@ class TestCustomPosixPath:
         )
         path = CustomPosixPath("/a", owner=mock_conn)
         assert path.expanduser() == path
+
+    def test_expanduser_getent_not_available_uses_passwd_fallback(self, mocker):
+        mock_conn = mocker.Mock()
+        mock_conn.execute_command.return_value = ConnectionCompletedProcess(
+            return_code=0, args="command", stdout="test:x:1000:1000:Test:/home/test:/bin/sh", stderr=""
+        )
+        path = CustomPosixPath("~/a", owner=mock_conn)
+
+        assert path.expanduser() == CustomPosixPath("/home/test/a", owner=mock_conn)
+        mock_conn.execute_command.assert_called_once_with(
+            'getent passwd "$(id -un)" 2>/dev/null || grep "^$(id -un):" /etc/passwd',
+            shell=True,
+            expected_return_codes=None,
+        )
 
     def test_is_file(self, custom_posix_path):
         custom_posix_path._owner.execute_command.return_value = ConnectionCompletedProcess(
