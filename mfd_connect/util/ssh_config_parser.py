@@ -3,7 +3,9 @@
 """Utility for parsing ~/.ssh/config and resolving Host mnemonics."""
 
 import getpass
+import re
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 
 import paramiko
@@ -44,7 +46,9 @@ def _parse_proxy_jump_hop(hop_spec: str) -> tuple[str, str | None, int | None]:
     """Parse a single ProxyJump hop specification.
 
     Handles formats like ``host``, ``user@host``, ``host:port``,
-    and ``user@host:port`` as allowed by OpenSSH.
+    and ``user@host:port`` as allowed by OpenSSH. An IPv6 address may be
+    bare or written as ``[address]`` / ``[address]:port``. A hop may also be an
+    ``ssh://`` URI.
 
     :param hop_spec: Single hop string from a ProxyJump value.
     :return: Tuple of (mnemonic_or_host, user_override, port_override).
@@ -52,15 +56,16 @@ def _parse_proxy_jump_hop(hop_spec: str) -> tuple[str, str | None, int | None]:
     user_override: str | None = None
     port_override: int | None = None
     spec = hop_spec.strip()
+    if spec.startswith("ssh://"):
+        spec = spec.removeprefix("ssh://").removesuffix("/")
     if "@" in spec:
-        user_override, spec = spec.split("@", 1)
-    if ":" in spec:
-        host_part, port_str = spec.rsplit(":", 1)
-        try:
-            port_override = int(port_str)
-            spec = host_part
-        except ValueError:
-            pass  # Not a port number, treat whole thing as host
+        user_override, spec = spec.rsplit("@", 1)
+    # A bare IPv6 address has several colons and does not match, so it stays whole.
+    match = re.fullmatch(r"(?:\[(?P<address>.+)\]|(?P<name>[^:]+))(?::(?P<port>\d+))?", spec)
+    if match:
+        spec = match["address"] or match["name"]
+        if match["port"]:
+            port_override = int(match["port"])
     return spec, user_override, port_override
 
 
@@ -74,12 +79,13 @@ def resolve_host(
     Resolves hostname, user, port, identity files, StrictHostKeyChecking
     and ProxyJump chains from the parsed SSH config.
 
-    :param mnemonic: Host alias from ~/.ssh/config.
+    :param mnemonic: Host alias from ~/.ssh/config, or the host of a ProxyJump hop.
     :param ssh_config: Parsed paramiko SSHConfig.
     :param _visited: Internal set for circular ProxyJump detection.
     :return: Fully resolved SSHHostConfig with proxy chain.
-    :raises ValueError: If mnemonic not found or circular ProxyJump detected.
+    :raises ValueError: If the requested mnemonic is not found or circular ProxyJump detected.
     """
+    is_hop = _visited is not None
     if _visited is None:
         _visited = set()
     if mnemonic in _visited:
@@ -89,10 +95,11 @@ def resolve_host(
     lookup = ssh_config.lookup(mnemonic)
     hostname = lookup.get("hostname", mnemonic)
 
-    # If hostname equals the mnemonic and there is no explicit config entry,
-    # the mnemonic was not found in the config file.
-    available_hosts = ssh_config.get_hostnames()
-    if mnemonic not in available_hosts and hostname == mnemonic:
+    # OpenSSH connects to a ProxyJump hop that has no Host block, so only the
+    # requested mnemonic must be known. A bare "*" block does not make it known.
+    patterns = ssh_config.get_hostnames() - {"*"}
+    known = mnemonic in patterns or any(fnmatch(mnemonic, pattern) for pattern in patterns)
+    if not is_hop and hostname == mnemonic and not known:
         raise ValueError(f"Host mnemonic '{mnemonic}' not found in SSH config")
 
     user = lookup.get("user", getpass.getuser())
@@ -100,6 +107,8 @@ def resolve_host(
     identity_file = lookup.get("identityfile", [])
     strict = lookup.get("stricthostkeychecking", "yes") != "no"
     proxy_jump_raw = lookup.get("proxyjump")
+    if proxy_jump_raw and proxy_jump_raw.lower() == "none":
+        proxy_jump_raw = None
 
     host_config = SSHHostConfig(
         hostname=hostname,
@@ -115,6 +124,8 @@ def resolve_host(
         chain: list[SSHHostConfig] = []
         for hop_spec in reversed(hops):
             mnemonic, user_override, port_override = _parse_proxy_jump_hop(hop_spec)
+            if not mnemonic:
+                raise ValueError(f"Empty ProxyJump hop in '{proxy_jump_raw}'")
             hop_config = resolve_host(mnemonic, ssh_config, set(_visited))
             if user_override:
                 hop_config.user = user_override
